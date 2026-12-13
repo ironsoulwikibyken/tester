@@ -325,6 +325,8 @@ end
 -- AUTO FARM ROCK
 ----------------------------------------------------------------------
 local farmOn = false
+local farmPaused = false      -- farm batu di-pause sementara saat auto buy potion
+local mobFarmPaused = false   -- farm mob di-pause sementara saat auto buy potion
 local farmConn = nil
 local attachment, mover, align
 local target = nil
@@ -340,6 +342,10 @@ local blacklist = {}
 local autoCrit = false -- kejar & pukul weak spot (critical) saat muncul di batu target
 local critTarget, critPart, critIgnored = nil, nil, nil
 local critSince, critLastHp = nil, nil
+-- mode Give: saat ore pilihan muncul (~50% HP), berhenti memukul dan menunggu
+-- ore diambil orang atau batu reset ke 100%, lalu lanjut mining lagi
+local giveOresOn = false
+local giveWait = { active = false, host = nil, since = 0, lastHp = nil }
 local minedCount = 0
 local rockList = {}
 local selectedRocks = {} -- set nama batu yang dipilih; kosong = semua batu
@@ -351,6 +357,14 @@ local rockOreData = {}     -- rockName -> set ore yang bisa keluar dari batu itu
 local rockHealthData = {}  -- rockName -> MaxHealth dari data game (fallback)
 local oreList = {}         -- semua ore yang bisa keluar dari batu (terurut)
 local selectedOres = {}    -- set ore yang dipilih; kosong = semua ore
+local giveOres = {}        -- set ore yang mau di-give: saat muncul, karakter menunggu
+-- kalau tidak ada batu dengan ore yang cocok:
+-- "tunggu" = diam sampai batu cocok muncul/respawn
+-- "tambang" = tambang batu lain juga sampai hancur
+local noMatchPolicy = "tunggu"
+-- auto save/load setting (bisa diatur di tab Settings)
+local autoSaveOn = true
+local autoLoadOn = true
 local refreshOreDropdown = nil
 
 local function anySelected(set) return next(set) ~= nil end
@@ -547,40 +561,48 @@ end
 local function pickTarget(hrp)
 	local now = os.clock()
 	local best, bestDist, bestHp
+	local bestAny, bestAnyDist
 	for _, r in ipairs(rockList) do
 		local host = r.host
 		local banned = blacklist[host]
-		local ok = host and host.Parent and (not banned or now >= banned)
-		if ok and anySelected(selectedRocks) and not selectedRocks[r.name] then
-			ok = false
+		local base = host and host.Parent and (not banned or now >= banned)
+		if base and anySelected(selectedRocks) and not selectedRocks[r.name] then
+			base = false
 		end
-		if ok and anySelected(selectedOres) then
-			local ores = r.ores or rockOreData[r.name]
-			local match = false
-			if ores then
-				for o in pairs(selectedOres) do
-					if ores[o] then match = true; break end
-				end
-			end
-			if not match then ok = false end
-		end
-		if ok then
+		-- batu mati tidak dipilih
+		if base then
 			local bb = host:FindFirstChildOfClass("BillboardGui")
 			if not bb then
-				ok = false
+				base = false
 			else
 				local hpLbl = bb:FindFirstChild("rockHP", true)
 				local hp = hpLbl and parseHp(hpLbl.Text)
-				if hp ~= nil and hp <= 0 then ok = false end
+				if hp ~= nil and hp <= 0 then base = false end
 			end
 		end
-		if ok then
+		if base then
 			local d = (r.pos - hrp.Position).Magnitude
-			if d <= FARM_CFG.maxTargetDistance then
-				local hp = 0
-				if targetMode ~= "Terdekat" then
-					hp = rockMaxHp(host, r.name)
+			local hp = 0
+			if targetMode ~= "Terdekat" then
+				hp = rockMaxHp(host, r.name)
+			end
+			-- kandidat utama: sesuai filter ore
+			local match = true
+			if anySelected(selectedOres) or (giveOresOn and anySelected(giveOres)) then
+				local ores = r.ores or rockOreData[r.name]
+				match = not anySelected(selectedOres)
+				if ores and not match then
+					for o in pairs(selectedOres) do
+						if ores[o] then match = true; break end
+					end
 				end
+				if ores and not match and giveOresOn then
+					for o in pairs(giveOres) do
+						if ores[o] then match = true; break end
+					end
+				end
+			end
+			if match and d <= FARM_CFG.maxTargetDistance then
 				local better
 				if not best then
 					better = true
@@ -593,9 +615,18 @@ local function pickTarget(hrp)
 				end
 				if better then best, bestDist, bestHp = r, d, hp end
 			end
+			-- kandidat cadangan: batu apa saja (dipakai kalau tidak ada yang cocok
+			-- dan pilihan "Kalau Ore Tidak Cocok" = Tambang Batu Lain)
+			if not match and noMatchPolicy == "tambang" and d <= FARM_CFG.maxTargetDistance then
+				if not bestAny or d < bestAnyDist then
+					bestAny, bestAnyDist = r, d
+				end
+			end
 		end
 	end
-	return best, bestDist
+	if best then return best, bestDist end
+	if bestAny then return bestAny, bestAnyDist end
+	return nil, nil
 end
 
 local function attemptEquipPickaxe()
@@ -657,33 +688,122 @@ local function farmStep(dt)
 			target = nil
 			miningSince = nil
 			stuckPos, stuckTime = nil, 0
+			giveWait.active = false
+			giveWait.host = nil
 		end
 	end
 
-	-- ore asli muncul setelah batu hancur ~50%: kalau yang dicari tidak ada,
-	-- tinggalkan batu ini dan cari batu lain (batu tidak dihancurkan penuh)
-	if target and anySelected(selectedOres) and not target.oreConfirmed then
+	-- ore asli muncul setelah batu hancur ~50%: Give menang kalau ore give ada,
+	-- kalau tidak ada ore yang dicari, tinggalkan batu ini (batu tidak dihancurkan penuh)
+	-- PENTING: Ore children muncul lebih dulu, attribute namanya menyusul beberapa
+	-- frame kemudian. Jangan putuskan "tidak cocok" saat attribute belum terbaca.
+	if target and (anySelected(selectedOres) or anySelected(giveOres)) and not target.oreChecked then
 		local ratio = targetHpRatio()
 		if ratio and ratio <= FARM_CFG.oreCheckAt then
 			local ores = embeddedOres(target.host)
-			if ores then
-				local match = false
-				for o in pairs(selectedOres) do
-					if ores[o] then match = true; break end
+			if not ores then
+				-- belum ada children ore sama sekali: reset tunggu
+				target.oreWaitSince = nil
+			elseif next(ores) ~= nil then
+				target.oreChecked = true
+				target.oreWaitSince = nil
+				local giveMatch = false
+				for o in pairs(giveOres) do
+					if ores[o] then giveMatch = true; break end
 				end
-				if match then
+				local mineMatch = false
+				for o in pairs(selectedOres) do
+					if ores[o] then mineMatch = true; break end
+				end
+				if giveOresOn and giveMatch then
+					-- ore give ada: berhenti dulu, tunggu diambil orang / batu reset
+					target.giveConfirmed = true
+					log("give cocok di", target.name)
+				elseif mineMatch or not anySelected(selectedOres) then
 					target.oreConfirmed = true
 					log("ore cocok di", target.name)
 				else
 					log("ore tidak ada, pindah:", target.name)
-					-- isi ore batu tidak akan berubah: jangan pernah kembali selama filter ini aktif
-					blacklist[target.host] = math.huge
+					if noMatchPolicy == "tambang" then
+						-- mode tambang semua: batu salah ore tetap dihancurkan sampai habis
+						target.oreConfirmed = true
+					else
+						-- isi ore batu tidak akan berubah: jangan pernah kembali selama filter ini aktif
+						-- (dibuka lagi hanya lewat clearFarmFocus saat filter diganti)
+						blacklist[target.host] = math.huge
+						target = nil
+						miningSince = nil
+						stuckPos, stuckTime = nil, 0
+						setVelocity(Vector3.zero)
+					end
+				end
+			else
+				-- children ore sudah ada tapi attribute namanya belum terbaca:
+				-- terus memukul dulu, tunggu maksimal 1 detik sebelum diputuskan
+				if not target.oreWaitSince then target.oreWaitSince = os.clock() end
+				if os.clock() - target.oreWaitSince > 1 then
+					log("ore belum terbaca, skip sementara:", target.name)
+					blacklist[target.host] = os.clock() + FARM_CFG.blacklistTime
 					target = nil
 					miningSince = nil
 					stuckPos, stuckTime = nil, 0
 					setVelocity(Vector3.zero)
 				end
 			end
+		end
+	end
+
+	-- GIVE ORES: ore give sudah muncul (~50% HP) -> berhenti memukul dan
+	-- menunggu sampai ore diambil orang atau batu reset ke 100% HP, lalu lanjut lagi
+	if giveOresOn and target and target.giveConfirmed then
+		if not giveWait.active or giveWait.host ~= target.host then
+			giveWait.active = true
+			giveWait.host = target.host
+			giveWait.since = os.clock()
+			giveWait.lastHp = targetHp()
+			giveWait.unreadable = nil
+			log("give: menunggu di", target.name)
+		end
+		local hp = targetHp()
+		local ratio = targetHpRatio()
+		local ores = embeddedOres(target.host)
+		local stillThere = false
+		if ores then
+			for o in pairs(giveOres) do
+				if ores[o] then stillThere = true; break end
+			end
+		end
+		local gone = not target.host.Parent or (hp ~= nil and hp <= 0)
+		-- reset = batu benar-benar balik ke HP penuh (bukan naik dikit karena regen)
+		local maxHp = target.host:GetAttribute("MaxHealth")
+		local reset = (ratio ~= nil and ratio >= 0.99)
+			or (hp ~= nil and maxHp ~= nil and maxHp > 0 and hp >= maxHp * 0.99)
+		if hp then giveWait.lastHp = hp end
+		-- ore terbaca hilang sesaat (attribute flicker) JANGAN langsung disimpulkan
+		-- diambil: beri tenggang 3 detik tetap menunggu di tempat
+		if not gone and not reset and not stillThere then
+			giveWait.unreadable = giveWait.unreadable or os.clock()
+			if os.clock() - giveWait.unreadable < 3 then
+				setVelocity(Vector3.zero)
+				facePoint(hrp, target.pos)
+				return
+			end
+		else
+			giveWait.unreadable = nil
+		end
+		if gone or reset or not stillThere then
+			log("give selesai:", gone and "batu hilang" or (reset and "batu reset" or "ore diambil"))
+			giveWait.active = false
+			giveWait.host = nil
+			giveWait.unreadable = nil
+			target = nil
+			miningSince = nil
+			stuckPos, stuckTime = nil, 0
+			setVelocity(Vector3.zero)
+		else
+			setVelocity(Vector3.zero)
+			facePoint(hrp, target.pos)
+			return
 		end
 	end
 
@@ -744,10 +864,10 @@ local function farmStep(dt)
 		if not r then
 			setVelocity(Vector3.zero)
 			facePoint(hrp, hrp.Position + hrp.CFrame.LookVector * 10)
-			-- tidak ada batu yang cocok: kalau kelamaan, buka blacklist permanen
-			-- (batu yang ore-nya mismatch bisa respawn/refresh; jangan dikunci selamanya)
+			-- tidak ada batu yang cocok: diam 0,5 dtk lalu buka blacklist supaya
+			-- batu yang pernah di-skip bisa dicoba lagi (perilaku awal)
 			idleNoTarget += dt
-			if idleNoTarget - lastIdleClear > 5 then
+			if idleNoTarget - lastIdleClear > 0.5 then
 				lastIdleClear = idleNoTarget
 				for host, until_ in pairs(blacklist) do
 					if until_ == math.huge then blacklist[host] = nil end
@@ -817,6 +937,7 @@ end
 local function startFarm()
 	if farmOn then return end
 	farmOn = true
+	farmPaused = false
 	target = nil
 	miningSince = nil
 	blacklist = {}
@@ -837,6 +958,7 @@ local function startFarm()
 	scanRocks()
 	local acc = 0
 	farmConn = RunService.RenderStepped:Connect(function(dt)
+		if farmPaused then return end
 		acc += dt
 		if acc >= FARM_CFG.scanInterval then
 			acc = 0
@@ -850,6 +972,7 @@ end
 local function stopFarm()
 	if not farmOn then return end
 	farmOn = false
+	farmPaused = false
 	if farmConn then farmConn:Disconnect(); farmConn = nil end
 	setVelocity(Vector3.zero)
 	local c, _, hum = getChar()
@@ -861,6 +984,444 @@ local function stopFarm()
 	target = nil
 	miningSince = nil
 	print("[ROCK] FARM OFF -", minedCount, "batu ditambang")
+end
+
+----------------------------------------------------------------------
+-- AUTO BUY POTION: restock otomatis saat potion habis
+-- (terbang ke penjual, bukan teleport; farm di-pause sebentar lalu lanjut)
+----------------------------------------------------------------------
+local AUTO_BUY = {
+	on = false,        -- restock otomatis aktif
+	trip = false,      -- sedang dalam perjalanan beli
+	potion = nil,      -- target manual (tombol Beli Sekali), mis. "MinerPotion2"
+	qty = 1,           -- jumlah yang dibeli sekali restock
+	busy = false,
+	phase = "idle",    -- idle | fly | buy | back | done
+	status = "mati",
+	lastResult = "belum pernah",
+	home = nil,        -- posisi awal untuk Beli Sekali (biar balik lagi)
+	queue = {},        -- antrian potion lain yang ikut dibeli dalam satu perjalanan
+	retryAt = {},      -- id/nama penjual -> waktu boleh coba restock lagi
+	thread = nil,
+}
+
+-- fungsi pause/resume farm dipasang setelah bagian farm mob
+local pauseFarmsForBuy, resumeFarmsAfterBuy
+
+local function potionVendorNames()
+	local out, seen = {}, {}
+	local prox = workspace:FindFirstChild("Proximity")
+	if not prox then return out end
+	for _, npc in ipairs(prox:GetChildren()) do
+		if not seen[npc.Name] and string.find(string.lower(npc.Name), "potion", 1, true) then
+			if npc:FindFirstChildWhichIsA("ProximityPrompt", true) then
+				seen[npc.Name] = true
+				out[#out + 1] = npc.Name
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+-- harga & limit dibaca dari upvalue ProximityController (client)
+local potionInfoCache = {}
+local potionInfoAt = 0
+local function potionInfo(name)
+	if not name then return nil end
+	if os.clock() - potionInfoAt > 10 then
+		potionInfoCache = {}
+		potionInfoAt = os.clock()
+		local prox = workspace:FindFirstChild("Proximity")
+		if prox then
+			for _, npc in ipairs(prox:GetChildren()) do
+				local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt then
+					local conns = getconnections(prompt.Triggered)
+					local c = conns and conns[1]
+					if c then
+						local ok, ups = pcall(debug.getupvalues, c.Function)
+						if ok and type(ups) == "table" then
+							for _, v in pairs(ups) do
+								if type(v) == "table" and type(v.Shop) == "table" and type(v.Shop[npc.Name]) == "table" then
+									potionInfoCache[npc.Name] = v.Shop[npc.Name]
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return potionInfoCache[name]
+end
+
+local function findPotionVendor(name)
+	if not name then return nil end
+	local prox = workspace:FindFirstChild("Proximity")
+	if not prox then return nil end
+	local _, hrp = getChar()
+	local best, bestD
+	for _, npc in ipairs(prox:GetChildren()) do
+		if npc.Name == name then
+			local part = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart")
+			if part then
+				local d = hrp and (part.Position - hrp.Position).Magnitude or 0
+				if not bestD or d < bestD then best, bestD = part, d end
+			end
+		end
+	end
+	return best
+end
+
+local function buyPotionOnce(name, qty)
+	local ok, rf = pcall(function()
+		return game:GetService("ReplicatedStorage").Shared.Packages.Knit.Services.ProximityService.RF.Purchase
+	end)
+	if not ok or not rf then return false, "remote purchase tidak ada" end
+	local okc, res = pcall(function() return rf:InvokeServer(name, qty) end)
+	if not okc then return false, tostring(res) end
+	if type(res) == "table" then
+		if res.Success == false then
+			local parts = {}
+			for k, v in pairs(res) do
+				if type(v) == "string" and v ~= "" then parts[#parts + 1] = v end
+			end
+			table.sort(parts)
+			return false, (#parts > 0) and table.concat(parts, " ") or "gagal"
+		end
+		return true, "ok"
+	end
+	if res == false then return false, "gagal" end
+	return true, "ok"
+end
+
+local function stopAutoBuy(status)
+	AUTO_BUY.trip = false
+	AUTO_BUY.busy = false
+	AUTO_BUY.phase = "idle"
+	AUTO_BUY.home = nil
+	if status then AUTO_BUY.status = status end
+	setVelocity(Vector3.zero)
+	local hasFarm = farmOn or mobFarmOn
+	local c, _, hum = getChar()
+	if c then setCollide(c, false) end
+	if hum and not hasFarm then
+		hum.PlatformStand = false
+		hum.AutoRotate = true
+	end
+	if align then align:Destroy(); align = nil end
+	if mover then mover:Destroy(); mover = nil end
+	if attachment then attachment:Destroy(); attachment = nil end
+	-- farm yang tadi di-pause lanjut lagi dari sini
+	if resumeFarmsAfterBuy then resumeFarmsAfterBuy() end
+end
+
+-- deteksi nyangkut saat terbang ke penjual (kalau mentok, naik dulu)
+local buyStuckPos, buyStuckTime, buyLiftUntil = nil, 0, 0
+
+local function autoBuyStep()
+	local c, hrp, hum = getChar()
+	if not (c and hrp) then AUTO_BUY.status = "karakter tidak ada" stopAutoBuy() return end
+	local name = AUTO_BUY.potion
+	if not name then AUTO_BUY.status = "pilih potion dulu" stopAutoBuy() return end
+
+	if AUTO_BUY.phase == "done" then
+		-- masih ada antrian potion lain? lanjut ke penjual berikutnya
+		local nextUp = table.remove(AUTO_BUY.queue, 1)
+		if nextUp then
+			AUTO_BUY.potion = nextUp.vendor
+			AUTO_BUY.phase = "fly"
+			AUTO_BUY.status = "lanjut beli " .. nextUp.vendor
+			return
+		end
+		stopAutoBuy("selesai • " .. AUTO_BUY.lastResult)
+		return
+	end
+
+	-- fase pulang (khusus Beli Sekali manual)
+	if AUTO_BUY.phase == "back" and AUTO_BUY.home then
+		local delta = AUTO_BUY.home - hrp.Position
+		if delta.Magnitude > 3 then
+			AUTO_BUY.status = string.format("kembali ke posisi awal (%.0f stud)", delta.Magnitude)
+			facePoint(hrp, AUTO_BUY.home)
+			setVelocity(delta.Unit * math.min(FARM_CFG.flySpeed, math.max(delta.Magnitude * 2, 10)))
+			return
+		end
+		stopAutoBuy("selesai • " .. AUTO_BUY.lastResult)
+		return
+	end
+
+	local part = findPotionVendor(name)
+	if not part then
+		AUTO_BUY.retryAt[name] = os.clock() + 60
+		local nextUp = table.remove(AUTO_BUY.queue, 1)
+		if nextUp then
+			AUTO_BUY.potion = nextUp.vendor
+			AUTO_BUY.phase = "fly"
+			AUTO_BUY.status = "penjual " .. name .. " tidak ada • lanjut " .. nextUp.vendor
+			return
+		end
+		stopAutoBuy("penjual " .. name .. " tidak ditemukan")
+		return
+	end
+	local aim = part.Position + Vector3.new(0, 2, 0)
+	local dist = (aim - hrp.Position).Magnitude
+
+	if dist > 7 then
+		AUTO_BUY.phase = "fly"
+		AUTO_BUY.status = string.format("terbang ke %s (%.0f stud)", name, dist)
+		local delta = aim - hrp.Position
+		facePoint(hrp, part.Position)
+		-- kalau 1.5 dtk tidak maju, angkat ke atas dulu biar lepas dari tanah/batu
+		if not buyStuckPos then
+			buyStuckPos = hrp.Position
+			buyStuckTime = 0
+		end
+		if (hrp.Position - buyStuckPos).Magnitude >= 2 then
+			buyStuckPos = hrp.Position
+			buyStuckTime = 0
+		else
+			buyStuckTime += 0.08
+		end
+		if buyStuckTime >= 1.5 then
+			buyLiftUntil = os.clock() + 1.5
+			buyStuckTime = 0
+			buyStuckPos = hrp.Position
+		end
+		local dir = delta.Unit
+		if os.clock() < buyLiftUntil then
+			dir = Vector3.new(dir.X, math.max(dir.Y, 0.6), dir.Z).Unit
+		end
+		setVelocity(dir * math.min(FARM_CFG.flySpeed, math.max(delta.Magnitude * 2, 10)))
+		return
+	end
+
+	setVelocity(Vector3.zero)
+	facePoint(hrp, part.Position)
+	if AUTO_BUY.busy then return end
+
+	AUTO_BUY.phase = "buy"
+	AUTO_BUY.busy = true
+	AUTO_BUY.status = string.format("membeli %dx %s", AUTO_BUY.qty, name)
+	local okBuy, msg = buyPotionOnce(name, AUTO_BUY.qty)
+	AUTO_BUY.busy = false
+	if okBuy then
+		AUTO_BUY.lastResult = string.format("%dx %s • %s", AUTO_BUY.qty, name, os.date("%H:%M:%S"))
+		AUTO_BUY.status = string.format("berhasil beli %dx %s", AUTO_BUY.qty, name)
+		-- jeda aman: jangan langsung terbang lagi kalau stok belum kebaca
+		AUTO_BUY.retryAt[name] = os.clock() + 20
+	else
+		AUTO_BUY.lastResult = "gagal: " .. msg
+		AUTO_BUY.status = "gagal: " .. msg
+		AUTO_BUY.retryAt[name] = os.clock() + 60
+	end
+	if AUTO_BUY.home then
+		AUTO_BUY.phase = "back"
+	else
+		AUTO_BUY.phase = "done"
+	end
+end
+
+-- mulai satu perjalanan beli. home = posisi yang dituju setelah beli
+-- (nil = langsung selesai, farm lanjut dari tempat penjual)
+local function startAutoBuyTrip(name, home)
+	if AUTO_BUY.trip then return false end
+	if not name then AUTO_BUY.status = "pilih potion dulu" return false end
+	local c, hrp, hum = getChar()
+	if not (c and hrp) then AUTO_BUY.status = "karakter belum siap" return false end
+	AUTO_BUY.potion = name
+	AUTO_BUY.home = home
+	AUTO_BUY.trip = true
+	AUTO_BUY.busy = false
+	AUTO_BUY.phase = "fly"
+	AUTO_BUY.status = "terbang ke penjual " .. name
+	buyStuckPos, buyStuckTime, buyLiftUntil = nil, 0, 0
+	if pauseFarmsForBuy then pauseFarmsForBuy() end
+	hum.PlatformStand = true
+	hum.AutoRotate = false
+	setCollide(c, true)
+	ensureMover(hrp)
+	AUTO_BUY.thread = task.spawn(function()
+		while AUTO_BUY.trip do
+			local ok, err = pcall(autoBuyStep)
+			if not ok then AUTO_BUY.status = "error: " .. tostring(err) end
+			task.wait(0.08)
+		end
+	end)
+	return true
+end
+
+----------------------------------------------------------------------
+-- AUTO POTION: pakai potion otomatis, tetap bisa ngehit
+-- (pakai ToolService.ToolActivated, tidak mengubah tool di tangan)
+----------------------------------------------------------------------
+local AUTO_POTION = {
+	on = false,
+	selected = {},    -- set id potion, misal "MinerPotion2"
+	busy = false,
+	status = "mati",
+	lastResult = "belum pernah",
+	cooldown = {},    -- id -> waktu (os.clock) boleh dicoba lagi
+}
+
+local cachedPotionSvc
+local function getPotionSvc()
+	local d0 = cachedPotionSvc and rawget(cachedPotionSvc, "Data")
+	if type(d0) == "table" and type(rawget(d0, "Potions")) == "table" then return cachedPotionSvc end
+	cachedPotionSvc = nil
+	local ok, found = pcall(function()
+		for _, obj in ipairs(getgc(true)) do
+			if type(obj) == "table" then
+				local d = rawget(obj, "Data")
+				if type(d) == "table" and type(rawget(d, "Potions")) == "table" and rawget(obj, "OnClientEvent") ~= nil then
+					return obj
+				end
+			end
+		end
+		return nil
+	end)
+	if ok and found then cachedPotionSvc = found end
+	return cachedPotionSvc
+end
+
+local function findPotionTool(id)
+	local bp = lp:FindFirstChild("Backpack")
+	local c = lp.Character
+	local t = bp and bp:FindFirstChild(id)
+	if not t and c then t = c:FindFirstChild(id) end
+	return t
+end
+
+-- sisa durasi buff dari label Hotbar (mis. "09:01" / "1:09:01")
+local function buffLeftFromHotbar(id)
+	local pg = lp:FindFirstChild("PlayerGui")
+	local hb = pg and pg:FindFirstChild("Hotbar")
+	local perks = hb and hb:FindFirstChild("Perks")
+	local frame = perks and perks:FindFirstChild(id)
+	local dur = frame and frame:FindFirstChild("Duration")
+	if not (dur and dur:IsA("TextLabel")) then return nil end
+	local nums = {}
+	for n in string.gmatch(dur.Text, "%d+") do nums[#nums + 1] = tonumber(n) end
+	if #nums == 2 then return nums[1] * 60 + nums[2] end
+	if #nums == 3 then return nums[1] * 3600 + nums[2] * 60 + nums[3] end
+	return nil
+end
+
+-- sisa buff dalam detik: dari Data.Potions, kalau tidak ada dari label Hotbar
+local function potionBuffLeft(id)
+	local svc = getPotionSvc()
+	if svc and type(svc.Data.Potions) == "table" then
+		local v = tonumber(svc.Data.Potions[id])
+		if v then return v end
+	end
+	return buffLeftFromHotbar(id)
+end
+
+-- daftar potion yang dimiliki (tool di tas) + yang buffnya sedang aktif
+local function potionCatalog()
+	local out, seen = {}, {}
+	local bp = lp:FindFirstChild("Backpack")
+	local c = lp.Character
+	local function addTool(t)
+		if not t:IsA("Tool") then return end
+		local id = tostring(t:GetAttribute("MiscJSON") or t.Name)
+		if seen[id] then return end
+		if not string.find(string.lower(id), "potion", 1, true) then return end
+		seen[id] = true
+		out[#out + 1] = {
+			id = id,
+			label = tostring(t:GetAttribute("Name") or id),
+			count = tonumber(t:GetAttribute("Count")) or 0,
+		}
+	end
+	if bp then for _, t in ipairs(bp:GetChildren()) do addTool(t) end end
+	if c then for _, t in ipairs(c:GetChildren()) do addTool(t) end end
+	local svc = getPotionSvc()
+	if svc then
+		for id in pairs(svc.Data.Potions) do
+			if not seen[id] then
+				seen[id] = true
+				out[#out + 1] = { id = id, label = id, count = 0 }
+			end
+		end
+	end
+	table.sort(out, function(a, b) return string.lower(a.label) < string.lower(b.label) end)
+	return out
+end
+
+local function potionById(id)
+	for _, p in ipairs(potionCatalog()) do
+		if p.id == id then return p end
+	end
+	return nil
+end
+
+-- nama yang dipilih = id potion (mis. "MinerPotion2"), tidak terbatas isi tas
+local function autoPotionSelectedLabels()
+	local ids = {}
+	for id in pairs(AUTO_POTION.selected) do ids[#ids + 1] = id end
+	table.sort(ids)
+	return ids
+end
+
+local function usePotionTool(id)
+	local ok, rf = pcall(function()
+		return game:GetService("ReplicatedStorage").Shared.Packages.Knit.Services.ToolService.RF.ToolActivated
+	end)
+	if not ok or not rf then return false end
+	local okc = pcall(function() return rf:InvokeServer(id, false) end)
+	return okc
+end
+
+local function autoPotionRun()
+	if next(AUTO_POTION.selected) == nil then
+		AUTO_POTION.status = "pilih potion dulu"
+		return
+	end
+	AUTO_POTION.busy = true
+	local now = os.clock()
+	local used, empty, lowLeft = {}, {}, nil
+	for id in pairs(AUTO_POTION.selected) do
+		local item = potionById(id)
+		local count = item and item.count or 0
+		local left = potionBuffLeft(id)
+		local readyAt = AUTO_POTION.cooldown[id] or 0
+		if count <= 0 then
+			empty[#empty + 1] = id
+		elseif now < readyAt then
+			if left and left > 0 and (not lowLeft or left < lowLeft) then lowLeft = left end
+		elseif left == nil or left <= 2 then
+			-- buff sudah habis / hampir habis: langsung pasang lagi
+			local okUse = usePotionTool(id)
+			task.wait(0.15)
+			local after = potionById(id)
+			local countAfter = after and after.count or 0
+			if countAfter < count then
+				used[#used + 1] = id
+				-- kalau sisa buff tidak terbaca, beri jeda supaya stok tidak boros
+				if left == nil then AUTO_POTION.cooldown[id] = os.clock() + 60 end
+			else
+				-- server menolak (buff masih aktif) / gagal: cek lagi beberapa detik lagi
+				AUTO_POTION.cooldown[id] = os.clock() + (okUse and 3 or 5)
+				if left and left > 0 and (not lowLeft or left < lowLeft) then lowLeft = left end
+			end
+		else
+			if not lowLeft or left < lowLeft then lowLeft = left end
+		end
+	end
+	AUTO_POTION.busy = false
+	if #used > 0 then
+		AUTO_POTION.lastResult = "pakai " .. table.concat(used, ", ") .. " • " .. os.date("%H:%M:%S")
+		AUTO_POTION.status = AUTO_POTION.lastResult
+	elseif #empty > 0 then
+		AUTO_POTION.status = "stok habis: " .. table.concat(empty, ", ")
+	elseif lowLeft then
+		AUTO_POTION.status = string.format("menunggu buff habis (sisa %d dtk)", math.floor(lowLeft))
+	else
+		AUTO_POTION.status = "menunggu"
+	end
 end
 
 ----------------------------------------------------------------------
@@ -1286,6 +1847,7 @@ end
 local function startMobFarm()
 	if mobFarmOn then return end
 	mobFarmOn = true
+	mobFarmPaused = false
 	mobFarmState = "travel"
 	mobTarget = nil
 	mobNoclipAcc, mobAnimAcc = 0, 0
@@ -1305,6 +1867,7 @@ end
 local function stopMobFarm()
 	if not mobFarmOn then return end
 	mobFarmOn = false
+	mobFarmPaused = false
 	mobFarmState = "travel"
 	mobTarget = nil
 	setVelocity(Vector3.zero)
@@ -1319,6 +1882,99 @@ local function stopMobFarm()
 	if attachment then attachment:Destroy(); attachment = nil end
 	mobTopCache = {}
 	print("[MOB] FARM OFF")
+end
+
+----------------------------------------------------------------------
+-- integrasi farm <-> auto buy potion
+-- farm di-pause saat karakter terbang beli, lalu lanjut otomatis
+----------------------------------------------------------------------
+pauseFarmsForBuy = function()
+	setVelocity(Vector3.zero)
+	if farmOn then
+		farmPaused = true
+		target = nil
+		miningSince = nil
+		stuckPos, stuckTime = nil, 0
+	end
+	if mobFarmOn then
+		mobFarmPaused = true
+		mobFarmState = "paused"
+		mobTarget = nil
+	end
+end
+
+resumeFarmsAfterBuy = function()
+	local c, hrp, hum = getChar()
+	if farmOn and farmPaused then
+		farmPaused = false
+		target = nil
+		miningSince = nil
+		stuckPos, stuckTime = nil, 0
+		if c and hum then
+			hum.PlatformStand = true
+			hum.AutoRotate = false
+			setCollide(c, true)
+			ensureMover(hrp)
+			attemptEquipPickaxe()
+		end
+		scanRocks()
+	end
+	if mobFarmOn and mobFarmPaused then
+		mobFarmPaused = false
+		mobFarmState = "travel"
+		mobTarget = nil
+		if c and hum then
+			hum.PlatformStand = true
+			hum.AutoRotate = false
+			setCollide(c, true)
+			ensureMover(hrp)
+			hookAnimator(hum)
+		end
+	end
+end
+
+-- cari nama penjual yang cocok dengan id potion (biasanya sama persis)
+local function findVendorForPotion(id)
+	if findPotionVendor(id) then return id end
+	local low = string.lower(id)
+	for _, v in ipairs(potionVendorNames()) do
+		local lv = string.lower(v)
+		if string.find(lv, low, 1, true) or string.find(low, lv, 1, true) then return v end
+	end
+	return nil
+end
+
+-- cek stok semua potion yang dipakai Auto Potion; yang habis -> terbang beli
+-- (bisa beberapa potion sekaligus dalam satu perjalanan)
+local function autoRestockCheck()
+	if not AUTO_BUY.on or AUTO_BUY.trip then return end
+	if not AUTO_POTION.on then return end
+	if next(AUTO_POTION.selected) == nil then
+		AUTO_BUY.status = "pilih potion di Auto Potion dulu"
+		return
+	end
+	local now = os.clock()
+	local need = {}
+	for id in pairs(AUTO_POTION.selected) do
+		local item = potionById(id)
+		local count = item and item.count or 0
+		if count <= 0 then
+			local vendor = findVendorForPotion(id)
+			if vendor then
+				if now >= (AUTO_BUY.retryAt[id] or 0) and now >= (AUTO_BUY.retryAt[vendor] or 0) then
+					need[#need + 1] = { id = id, vendor = vendor }
+				end
+			end
+		end
+	end
+	if #need == 0 then return end
+	table.sort(need, function(a, b) return a.id < b.id end)
+	local first = table.remove(need, 1)
+	AUTO_BUY.queue = need
+	if startAutoBuyTrip(first.vendor, nil) then
+		AUTO_BUY.status = "stok habis • terbang beli " .. first.vendor
+			.. (#need > 0 and (" + " .. #need .. " potion lain") or "")
+	end
 end
 
 local function mobFarmStep(dt)
@@ -1653,6 +2309,37 @@ end
 local PANEL_W, PANEL_H = 720, 420
 
 local playerGui = lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui")
+
+-- kalau script dijalankan ulang di sesi yang sama: matikan SEMUA instance panel
+-- lama (bukan cuma yang terakhir), supaya tidak ada loop lama yang masih jalan
+-- (mis. auto potion yang tidak bisa dimatikan dari UI baru)
+local panelRegistry = _G.__kennythPanels
+if type(panelRegistry) ~= "table" then
+	panelRegistry = {}
+	_G.__kennythPanels = panelRegistry
+end
+for i = #panelRegistry, 1, -1 do
+	local destroyOld = panelRegistry[i]
+	panelRegistry[i] = nil
+	pcall(destroyOld)
+end
+
+-- lalu hapus GUI lamanya supaya tidak ada panel dobel
+local oldApi = _G.KennythPanel
+if oldApi then
+	pcall(function()
+		if oldApi.setFarm then oldApi.setFarm(false) end
+		if oldApi.setMobFarm then oldApi.setMobFarm(false) end
+		if oldApi.setEsp then oldApi.setEsp(false) end
+		if oldApi.setMobEsp then oldApi.setMobEsp(false) end
+		if oldApi.setRetry then oldApi.setRetry(false) end
+		if oldApi.setReveal then oldApi.setReveal(false) end
+		if oldApi.setCrit then oldApi.setCrit(false) end
+	end)
+end
+local oldGui = playerGui:FindFirstChild("KennythPanel")
+if oldGui then oldGui:Destroy() end
+
 local panelGui = Instance.new("ScreenGui")
 panelGui.Name = "KennythPanel"
 panelGui.ResetOnSpawn = false
@@ -2033,26 +2720,29 @@ local function addDropdown(page, text, cfg)
 	return { refresh = refresh }
 end
 
-local function addSlider(page, text, min, max, initial, fmt, onChange)
+local function addSlider(page, text, min, max, initial, fmt, onChange, step)
 	local row = makeRow(page, 56, false)
 	rowLabel(row, text, 12, 100)
 
 	local valueBox = Instance.new("Frame")
-	valueBox.Size = UDim2.fromOffset(52, 18)
-	valueBox.Position = UDim2.new(1, -64, 0, 6)
+	valueBox.Size = UDim2.fromOffset(60, 18)
+	valueBox.Position = UDim2.new(1, -72, 0, 6)
 	valueBox.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
 	valueBox.BorderSizePixel = 0
 	valueBox.Parent = row
 	round(valueBox, 5)
 
-	local valueLbl = Instance.new("TextLabel")
-	valueLbl.Size = UDim2.fromScale(1, 1)
-	valueLbl.BackgroundTransparency = 1
-	valueLbl.Font = Enum.Font.GothamBold
-	valueLbl.TextSize = 11
-	valueLbl.TextColor3 = THEME.text
-	valueLbl.Text = ""
-	valueLbl.Parent = valueBox
+	-- angka bisa diketik langsung: ketuk, ketik, lalu Enter / ketuk di luar
+	local valueInput = Instance.new("TextBox")
+	valueInput.Size = UDim2.fromScale(1, 1)
+	valueInput.BackgroundTransparency = 1
+	valueInput.Font = Enum.Font.GothamBold
+	valueInput.TextSize = 11
+	valueInput.TextColor3 = THEME.text
+	valueInput.TextXAlignment = Enum.TextXAlignment.Center
+	valueInput.Text = ""
+	valueInput.ClearTextOnFocus = false
+	valueInput.Parent = valueBox
 
 	local trackBtn = Instance.new("TextButton")
 	trackBtn.Size = UDim2.new(1, -24, 0, 6)
@@ -2073,11 +2763,15 @@ local function addSlider(page, text, min, max, initial, fmt, onChange)
 
 	local value = math.clamp(initial, min, max)
 	local function paint()
-		valueLbl.Text = fmt and fmt(value) or tostring(value)
+		if not valueInput:IsFocused() then
+			valueInput.Text = fmt and fmt(value) or tostring(value)
+		end
 		fill.Size = UDim2.new((value - min) / math.max(max - min, 1), 0, 1, 0)
 	end
+	local stepSize = step or 1
 	local function setValue(v, fire)
-		v = math.clamp(math.floor(v + 0.5), min, max)
+		v = math.clamp(math.floor(v / stepSize + 0.5) * stepSize, min, max)
+		v = math.floor(v * 1000 + 0.5) / 1000
 		if v == value then return end
 		value = v
 		paint()
@@ -2104,6 +2798,17 @@ local function addSlider(page, text, min, max, initial, fmt, onChange)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = false
 		end
+	end)
+
+	-- terapkan angka yang diketik; kalau sedang menggeser slider, ketikan diabaikan
+	valueInput.FocusLost:Connect(function()
+		if dragging then
+			valueInput.Text = fmt and fmt(value) or tostring(value)
+			return
+		end
+		local num = tonumber((valueInput.Text:gsub("[^%d%.%-]", "")))
+		if num then setValue(num, true) end
+		valueInput.Text = fmt and fmt(value) or tostring(value)
 	end)
 
 	paint()
@@ -2397,12 +3102,18 @@ modalSearch:GetPropertyChangedSignal("Text"):Connect(refreshModalList)
 ----------------------------------------------------------------------
 -- state UI
 ----------------------------------------------------------------------
-local uiFarmRock, uiFarmMob, uiEspRock, uiMobEsp, uiCrit, uiRetry, uiReveal
-local uiRockDd, uiOreDd, uiTargetDd, uiMobModeDd
+local uiFarmRock, uiFarmMob, uiEspRock, uiMobEsp, uiCrit, uiRetry, uiReveal, uiGiveOres
+local uiSellOres, uiSellRunes, uiSellInterval
+local uiAutoBuy, uiAutoBuyPotionDd, uiAutoBuyQty
+local uiAutoPotion, uiAutoPotionDd
+local uiRockDd, uiOreDd, uiGiveOreDd, uiTargetDd, uiMobModeDd, uiNoMatchDd
+local uiScaleSlider, uiFlySlider, uiMobHitSlider, uiMobScanSlider
+local uiAutoSaveToggle, uiAutoLoadToggle
 local setTargetMode
 local toggleKey, rebinding = Enum.KeyCode.RightShift, false
 
--- farm batu dan farm mob tidak boleh jalan bersamaan (sama-sama pakai mover karakter)
+-- farm batu & farm mob tetap tidak boleh bersamaan (sama-sama pakai mover karakter)
+-- tapi Auto Buy Potion boleh nyala bareng farm: farm di-pause saat terbang beli
 local function applyFarmRock(v)
 	if v then
 		if mobFarmOn then
@@ -2427,11 +3138,26 @@ local function applyFarmMob(v)
 	end
 end
 
+local function applyAutoBuy(v)
+	AUTO_BUY.on = v and true or false
+	if v then
+		AUTO_BUY.retryAt = {}
+		AUTO_BUY.status = "aktif • restock saat potion habis"
+		if next(AUTO_POTION.selected) == nil then
+			AUTO_BUY.status = "pilih potion di Auto Potion dulu"
+		end
+	else
+		if AUTO_BUY.trip then stopAutoBuy("mati") else AUTO_BUY.status = "mati" end
+	end
+end
+
 local function clearFarmFocus()
 	target = nil
 	miningSince = nil
 	blacklist = {}
 	stuckPos, stuckTime = nil, 0
+	giveWait.active = false
+	giveWait.host = nil
 end
 
 local function joined(set)
@@ -2476,6 +3202,402 @@ local MOB_MODES = { "Di Atas", "Di Depan" }
 ----------------------------------------------------------------------
 loadOreData()
 
+----------------------------------------------------------------------
+-- auto sell stash: hanya item TANPA bintang favorit
+----------------------------------------------------------------------
+local AUTO_SELL = { ores = false, runes = false, busy = false, lastRun = 0, lastResult = "belum pernah", interval = 5 }
+do
+-- jual langsung lewat RF.SellAnywhere (dictionary nama/GUID -> jumlah).
+-- tanpa buka stash, tanpa dialog, favorit tidak pernah dikirim.
+local cachedSvc
+
+local function getInvService()
+	if cachedSvc and type(cachedSvc.Data) == "table" and type(cachedSvc.Data.Inventory) == "table" then
+		return cachedSvc
+	end
+	cachedSvc = nil
+	local ok, found = pcall(function()
+		for _, obj in ipairs(getgc(true)) do
+			if type(obj) == "table" then
+				local d = rawget(obj, "Data")
+				if type(d) == "table" and type(rawget(d, "Inventory")) == "table" and rawget(obj, "OnClientEvent") ~= nil then
+					return obj
+				end
+			end
+		end
+		return nil
+	end)
+	if ok and found then
+		cachedSvc = found
+		return found
+	end
+	return nil
+end
+
+local function getSellRemote()
+	local ok, rf = pcall(function()
+		return game:GetService("ReplicatedStorage").Shared.Packages.Knit.Services.InventoryService.RF.SellAnywhere
+	end)
+	if ok then return rf end
+	return nil
+end
+
+-- akun tanpa gamepass tidak didukung: tidak ada teleport ke NPC.
+
+local function collect(wantOres, wantRunes)
+	local svc = getInvService()
+	if not svc then return nil, "data inventory tidak terbaca" end
+	local inv = svc.Data.Inventory
+	local favs = svc.Data.Favorites
+	if type(favs) ~= "table" then favs = {} end
+	local dict = {}
+	local nOre, nRune, qOre, qRune = 0, 0, 0, 0
+	if wantOres then
+		for name, qty in pairs(inv) do
+			if type(qty) == "number" and qty > 0 and favs[name] ~= true then
+				dict[name] = qty
+				nOre += 1
+				qOre += qty
+			end
+		end
+	end
+	if wantRunes then
+		local misc = rawget(inv, "Misc")
+		if type(misc) == "table" then
+			for _, item in pairs(misc) do
+				if type(item) == "table" then
+					local g = rawget(item, "GUID")
+					if type(g) == "string" and favs[g] ~= true then
+						local q = tonumber(rawget(item, "Quantity")) or 1
+						dict[g] = q
+						nRune += 1
+						qRune += q
+					end
+				end
+			end
+		end
+	end
+	return dict, nOre, nRune, qOre, qRune
+end
+
+-- satu kali jual; label diisi hanya untuk tombol Coba Sell
+local function sellPass(wantOres, wantRunes, label)
+	local dict, nOre, nRune = collect(wantOres, wantRunes)
+	if not dict then
+		AUTO_SELL.lastResult = tostring(nOre)
+		return
+	end
+	if next(dict) == nil then
+		if label then AUTO_SELL.lastResult = label .. ": tidak ada item" end
+		return
+	end
+	local rf = getSellRemote()
+	if not rf then
+		AUTO_SELL.lastResult = "remote SellAnywhere tidak ditemukan"
+		return
+	end
+	pcall(function() rf:InvokeServer(dict) end)
+	task.wait(1.2)
+	local rem, rOre, rRune = collect(wantOres, wantRunes)
+	local leftOre = rem and rOre or 0
+	local leftRune = rem and rRune or 0
+	local soldOre = math.max(nOre - leftOre, 0)
+	local soldRune = math.max(nRune - leftRune, 0)
+	local parts = {}
+	if soldOre > 0 then table.insert(parts, soldOre .. " ore") end
+	if soldRune > 0 then table.insert(parts, soldRune .. " rune") end
+	local msg
+	if #parts == 0 then
+		msg = "gagal jual"
+	else
+		msg = "terjual " .. table.concat(parts, " + ")
+	end
+	if rem and next(rem) ~= nil then
+		msg = msg .. " • sisa " .. leftOre .. " ore / " .. leftRune .. " rune"
+	end
+	AUTO_SELL.lastResult = (label and (label .. ": ") or "") .. msg
+end
+
+local function runSellTask(fn)
+	if AUTO_SELL.busy then return false end
+	AUTO_SELL.busy = true
+	task.spawn(function()
+		local ok, err = pcall(fn)
+		if not ok then AUTO_SELL.lastResult = "error: " .. tostring(err) end
+		AUTO_SELL.busy = false
+	end)
+	return true
+end
+
+local function runAutoSell()
+	if not AUTO_SELL.ores and not AUTO_SELL.runes then return end
+	runSellTask(function() sellPass(AUTO_SELL.ores, AUTO_SELL.runes) end)
+end
+
+local function testSell(kind)
+	runSellTask(function()
+		if kind == "rune" then
+			sellPass(false, true, "Coba rune")
+		else
+			sellPass(true, false, "Coba ore")
+		end
+	end)
+end
+AUTO_SELL.run = runAutoSell
+AUTO_SELL.test = testSell
+end
+
+----------------------------------------------------------------------
+-- AUTO SAVE / AUTO LOAD SETTING
+----------------------------------------------------------------------
+local SETTINGS_FILE = "kennyth-settings.json"
+local settingsAlive = true
+
+local function setToArray(set)
+	local out = {}
+	for k, v in pairs(set) do
+		if v then out[#out + 1] = k end
+	end
+	table.sort(out)
+	return out
+end
+
+local function arrayToSet(arr, target)
+	for k in pairs(target) do target[k] = nil end
+	if type(arr) == "table" then
+		for _, v in ipairs(arr) do
+			if type(v) == "string" then target[v] = true end
+		end
+	end
+end
+
+local function buildSettings()
+	return {
+		rocks = setToArray(selectedRocks),
+		ores = setToArray(selectedOres),
+		giveOres = setToArray(giveOres),
+		noMatchPolicy = noMatchPolicy,
+		targetMode = targetMode,
+		flySpeed = FARM_CFG.flySpeed,
+		crit = autoCrit,
+		giveOn = giveOresOn,
+		espRock = espOn,
+		mobEsp = mobEspOn,
+		farmRock = farmOn,
+		farmMob = mobFarmOn,
+		mobMode = MOB_CFG.mode,
+		mobHitDistance = MOB_CFG.hitDistance,
+		mobScanDistance = MOB_CFG.maxTargetDistance,
+		retry = retryOn,
+		reveal = revealOn,
+		sellOres = AUTO_SELL.ores,
+		sellRunes = AUTO_SELL.runes,
+		sellInterval = AUTO_SELL.interval,
+		autoBuy = AUTO_BUY.on,
+		autoBuyQty = AUTO_BUY.qty,
+		autoBuyPotion = AUTO_BUY.potion,
+		autoPotion = AUTO_POTION.on,
+		autoPotionList = setToArray(AUTO_POTION.selected),
+		scale = uiScale and math.floor(uiScale.Scale * 100 + 0.5) or 100,
+		autoSave = autoSaveOn,
+		autoLoad = autoLoadOn,
+	}
+end
+
+local function encodeSettings()
+	local ok, encoded = pcall(function()
+		return game:GetService("HttpService"):JSONEncode(buildSettings())
+	end)
+	if ok and type(encoded) == "string" then return encoded end
+	return nil
+end
+
+local function loadSettingsFile()
+	local ok, data = pcall(function()
+		if isfile and not isfile(SETTINGS_FILE) then return nil end
+		return game:GetService("HttpService"):JSONDecode(readfile(SETTINGS_FILE))
+	end)
+	if ok and type(data) == "table" then return data end
+	return nil
+end
+
+-- simpan sekarang juga (dipakai tombol & saat toggle auto save diubah)
+local function saveSettingsNow()
+	local encoded = encodeSettings()
+	if encoded then pcall(function() writefile(SETTINGS_FILE, encoded) end) end
+end
+
+-- auto save: tulis file hanya kalau ada yang berubah (dicek tiap 2 detik)
+local function startAutoSave()
+	task.spawn(function()
+		local last = nil
+		while settingsAlive do
+			task.wait(2)
+			if autoSaveOn then
+				local encoded = encodeSettings()
+				if encoded and encoded ~= last then
+					last = encoded
+					pcall(function() writefile(SETTINGS_FILE, encoded) end)
+				end
+			end
+		end
+	end)
+end
+
+-- auto load: kembalikan semua settingan yang tersimpan
+local function restoreSettings()
+	local data = loadSettingsFile()
+	if not data then return end
+	-- baca preferensi auto save/load dulu
+	autoLoadOn = data.autoLoad ~= false
+	autoSaveOn = data.autoSave ~= false
+	if uiAutoSaveToggle then uiAutoSaveToggle.set(autoSaveOn) end
+	if uiAutoLoadToggle then uiAutoLoadToggle.set(autoLoadOn) end
+	if not autoLoadOn then return end
+	arrayToSet(data.rocks, selectedRocks)
+	arrayToSet(data.ores, selectedOres)
+	arrayToSet(data.giveOres, giveOres)
+	if data.noMatchPolicy == "tambang" or data.noMatchPolicy == "tunggu" then
+		noMatchPolicy = data.noMatchPolicy
+	end
+	if type(data.targetMode) == "string" then targetMode = data.targetMode end
+	if type(data.flySpeed) == "number" then FARM_CFG.flySpeed = math.clamp(data.flySpeed, 10, 120) end
+	autoCrit = data.crit == true
+	MOB_CFG.mode = (data.mobMode == "front") and "front" or "above"
+	if type(data.mobHitDistance) == "number" then MOB_CFG.hitDistance = math.clamp(data.mobHitDistance, 0, 30) end
+	if type(data.mobScanDistance) == "number" then MOB_CFG.maxTargetDistance = math.clamp(data.mobScanDistance, 100, 5000) end
+	if type(data.sellInterval) == "number" then AUTO_SELL.interval = math.clamp(data.sellInterval, 1, 300) end
+	if type(data.autoBuyQty) == "number" then AUTO_BUY.qty = math.clamp(math.floor(data.autoBuyQty), 1, 10) end
+	if type(data.autoBuyPotion) == "string" then AUTO_BUY.potion = data.autoBuyPotion end
+	arrayToSet(data.autoPotionList, AUTO_POTION.selected)
+
+	-- sinkron ke UI (tanpa memicu fitur)
+	if uiCrit then uiCrit.set(autoCrit) end
+	if uiFlySlider then uiFlySlider.set(FARM_CFG.flySpeed) end
+	if uiMobHitSlider then uiMobHitSlider.set(MOB_CFG.hitDistance) end
+	if uiMobScanSlider then uiMobScanSlider.set(MOB_CFG.maxTargetDistance) end
+	if uiSellInterval then uiSellInterval.set(AUTO_SELL.interval) end
+	if uiAutoBuyQty then uiAutoBuyQty.set(AUTO_BUY.qty) end
+	if type(data.scale) == "number" then
+		local sc = math.clamp(data.scale, 50, 150)
+		uiScale.Scale = sc / 100
+		if uiScaleSlider then uiScaleSlider.set(sc) end
+	end
+	if uiRockDd then uiRockDd.refresh() end
+	if uiOreDd then uiOreDd.refresh() end
+	if uiGiveOreDd then uiGiveOreDd.refresh() end
+	if uiTargetDd then uiTargetDd.refresh() end
+	if uiMobModeDd then uiMobModeDd.refresh() end
+	if uiAutoBuyPotionDd then uiAutoBuyPotionDd.refresh() end
+	if uiAutoPotionDd then uiAutoPotionDd.refresh() end
+	if uiNoMatchDd then uiNoMatchDd.refresh() end
+
+	-- fitur yang tersimpan: nyalakan sesuai urutan aman
+	if data.giveOn then
+		giveOresOn = true
+		if uiGiveOres then uiGiveOres.set(true) end
+	end
+	if data.sellOres then AUTO_SELL.ores = true; if uiSellOres then uiSellOres.set(true) end end
+	if data.sellRunes then AUTO_SELL.runes = true; if uiSellRunes then uiSellRunes.set(true) end end
+	if data.autoPotion then
+		AUTO_POTION.on = true
+		AUTO_POTION.cooldown = {}
+		AUTO_POTION.status = "mulai"
+		if uiAutoPotion then uiAutoPotion.set(true) end
+	end
+	if data.autoBuy then
+		if uiAutoBuy then uiAutoBuy.set(true) end
+		applyAutoBuy(true)
+	end
+	if data.espRock then
+		if uiEspRock then uiEspRock.set(true) end
+		startEsp()
+	end
+	if data.mobEsp then
+		if uiMobEsp then uiMobEsp.set(true) end
+		startMobESP()
+	end
+	if data.retry then
+		if uiRetry then uiRetry.set(true) end
+		startAutoRetry()
+	end
+	if data.reveal then
+		if uiReveal then uiReveal.set(true) end
+		startAutoReveal()
+	end
+	if data.farmMob then
+		if uiFarmMob then uiFarmMob.set(true) end
+		applyFarmMob(true)
+	elseif data.farmRock then
+		if uiFarmRock then uiFarmRock.set(true) end
+		applyFarmRock(true)
+	end
+end
+
+-- MERCHANT SHOP (buka UI merchant dari jauh, tanpa terbang ke NPC)
+local MERCHANT = { last = "-" }
+do
+	local function ctrl()
+		local rs = game:GetService("ReplicatedStorage")
+		local c = rs:FindFirstChild("Controllers")
+		local uic = c and c:FindFirstChild("UIController")
+		local mod = uic and uic:FindFirstChild("MerchantShop")
+		if not mod then return nil end
+		local ok, res = pcall(require, mod)
+		if ok and type(res) == "table" then return res end
+		return nil
+	end
+
+	local function gui()
+		local pg = lp:FindFirstChild("PlayerGui")
+		return pg and pg:FindFirstChild("MerchantShop")
+	end
+
+	MERCHANT.isOpen = function()
+		local g = gui()
+		local frame = g and g:FindFirstChild("Frame")
+		return (frame and frame.Visible) == true
+	end
+
+	MERCHANT.open = function()
+		local ms = ctrl()
+		if not ms then return false, "MerchantShop controller tidak ditemukan" end
+		-- Jangan panggil Load kalau list sudah terisi: Load menambah item baru (dobel)
+		local list = gui() and gui():FindFirstChild("List", true)
+		local hasItem = false
+		if list then
+			for _, ch in ipairs(list:GetChildren()) do
+				if ch:IsA("Frame") then hasItem = true break end
+			end
+		end
+		if not hasItem then
+			pcall(function() ms:Load("MazeMerchant") end)
+		end
+		local ok, err = pcall(function() ms:Open() end)
+		if ok then return true, "terbuka" end
+		return false, tostring(err)
+	end
+
+	MERCHANT.close = function()
+		local ms = ctrl()
+		if ms then pcall(function() ms:Close() end) end
+	end
+
+	MERCHANT.stockText = function()
+		local ms = ctrl()
+		local slot = ms and type(ms.Slots) == "table" and ms.Slots.FungisMushroom
+		if not slot then return "?" end
+		local stock = "?"
+		for _, d in ipairs(slot:GetDescendants()) do
+			if d:IsA("TextLabel") then
+				local s = d.Text
+				if s == "No Stock" or string.find(s, "Stock") then stock = s end
+			end
+		end
+		return stock
+	end
+end
+
 -- MAIN
 do
 	local page = newPage("Main")
@@ -2483,7 +3605,10 @@ do
 	addStatus(page, "Status Farm Batu", function()
 		local lines = {}
 		if farmOn then
-			if target then
+			if giveWait.active then
+				lines[1] = "Give: " .. (target and target.name or "?") .. " • menunggu " .. string.format("%.0f dtk", os.clock() - giveWait.since)
+				lines[2] = "Berdiri di depan batu, tidak memukul..."
+			elseif target then
 				lines[1] = "Batu: " .. target.name
 				lines[2] = miningSince and "Menambang..." or "Mendekati batu..."
 			elseif idleNoTarget > 3 then
@@ -2530,8 +3655,30 @@ do
 			selectedOres = {}
 			clearFarmFocus()
 		end,
-		valueText = function() return shortList(selectedOres) end,
+		valueText = function() return anySelected(selectedOres) and shortList(selectedOres) or "Off" end,
 	})
+	uiGiveOreDd = addDropdown(page, "Ores To Give", {
+		multi = true,
+		searchable = true,
+		options = oreOptions,
+		isSelected = function(name) return giveOres[name] == true end,
+		onPick = function(name)
+			if giveOres[name] then giveOres[name] = nil else giveOres[name] = true end
+			clearFarmFocus()
+		end,
+		onReset = function()
+			giveOres = {}
+			clearFarmFocus()
+		end,
+		valueText = function() return anySelected(giveOres) and shortList(giveOres) or "Off" end,
+	})
+	uiGiveOres = addToggle(page, "Give Ores from Mining", false, function(v)
+		giveOresOn = v
+		if not v then
+			giveWait.active = false
+			giveWait.host = nil
+		end
+	end)
 	uiTargetDd = addDropdown(page, "Target Farm", {
 		multi = false,
 		searchable = false,
@@ -2544,10 +3691,10 @@ do
 	uiEspRock = addToggle(page, "ESP Rock", false, function(v)
 		if v then startEsp() else stopEsp() end
 	end)
-	addSlider(page, "Kecepatan Terbang", 10, 120, FARM_CFG.flySpeed, function(v) return tostring(v) end, function(v)
+	uiFlySlider = addSlider(page, "Kecepatan Terbang", 10, 120, FARM_CFG.flySpeed, function(v) return tostring(v) end, function(v)
 		FARM_CFG.flySpeed = v
 	end)
-	addReminder(page, "Reminder", "Rocks/Ores kosong = semua. Filter ore: batu ditambang sampai ~50% HP, lalu dilanjutkan hanya kalau ore pilihan muncul.")
+	addReminder(page, "Reminder", "Rocks kosong = semua batu. Ores To Mine kosong = Off (tanpa filter ore). Give Ores: saat ore di Ores To Give muncul (~50% HP), karakter berhenti memukul dan menunggu ore diambil orang / batu reset, lalu lanjut lagi. Kalau ore mine dan ore give ada di batu yang sama, Give yang menang.")
 
 	addSection(page, "Combat Farm")
 	addStatus(page, "Status Farm Mob", function()
@@ -2580,10 +3727,10 @@ do
 		onReset = function() end,
 		valueText = function() return MOB_CFG.mode == "above" and "Di Atas" or "Di Depan" end,
 	})
-	addSlider(page, "Jarak Hit ke Mob (stud)", 0, 30, MOB_CFG.hitDistance, function(v) return tostring(v) end, function(v)
+	uiMobHitSlider = addSlider(page, "Jarak Hit ke Mob (stud)", 0, 30, MOB_CFG.hitDistance, function(v) return tostring(v) end, function(v)
 		MOB_CFG.hitDistance = v
 	end)
-	addSlider(page, "Jarak Cari Mob", 100, 5000, MOB_CFG.maxTargetDistance, function(v) return tostring(v) end, function(v)
+	uiMobScanSlider = addSlider(page, "Jarak Cari Mob", 100, 5000, MOB_CFG.maxTargetDistance, function(v) return tostring(v) end, function(v)
 		MOB_CFG.maxTargetDistance = v
 	end)
 	uiMobEsp = addToggle(page, "Mob ESP", false, function(v)
@@ -2597,11 +3744,163 @@ do
 	end)
 	addReminder(page, "Reminder", "Auto Retry/Reveal bekerja di layar akhir raid: reveal dulu, lalu retry beberapa detik setelahnya.")
 end
+-- POTION
+do
+	local page = newPage("Potion")
+	addSection(page, "Auto Buy Potion")
+	addStatus(page, "Status Auto Buy", function()
+		local lines = {}
+		local labels = autoPotionSelectedLabels()
+		local hud = "Restock: " .. (AUTO_BUY.on and "AKTIF" or "off")
+			.. "  •  " .. AUTO_BUY.qty .. "x per beli"
+			.. "  •  pantau: " .. (#labels > 0 and table.concat(labels, ", ") or "Off")
+		local inf = potionInfo(AUTO_BUY.potion)
+		if inf and inf.Price then
+			hud = hud .. "  •  manual $" .. tostring(inf.Price)
+			if inf.MaxPurchaseLimit then hud = hud .. " (max " .. tostring(inf.MaxPurchaseLimit) .. ")" end
+		end
+		lines[1] = hud
+		lines[2] = AUTO_BUY.status .. "  •  terakhir: " .. AUTO_BUY.lastResult
+		return lines
+	end)
+	uiAutoBuyPotionDd = addDropdown(page, "Potion (manual / Beli Sekali)", {
+		multi = false,
+		searchable = true,
+		options = potionVendorNames,
+		isSelected = function(name) return AUTO_BUY.potion == name end,
+		onPick = function(name)
+			AUTO_BUY.potion = name
+			uiAutoBuyPotionDd.refresh()
+		end,
+		onReset = function()
+			AUTO_BUY.potion = nil
+			uiAutoBuyPotionDd.refresh()
+		end,
+		valueText = function()
+			local inf = potionInfo(AUTO_BUY.potion)
+			local txt = AUTO_BUY.potion or "Off"
+			if inf and inf.Price then txt = txt .. " ($" .. tostring(inf.Price) .. ")" end
+			return txt
+		end,
+	})
+	uiAutoBuyQty = addSlider(page, "Jumlah Beli", 1, 10, AUTO_BUY.qty, function(v) return tostring(math.floor(v + 0.5)) end, function(v)
+		AUTO_BUY.qty = math.max(1, math.floor(v + 0.5))
+	end)
+	uiAutoBuy = addToggle(page, "Auto Buy Potion (restock saat habis)", false, applyAutoBuy)
+	addButton(page, "Beli Sekali (Coba)", function()
+		if not AUTO_BUY.potion then AUTO_BUY.status = "pilih potion dulu" return end
+		local _, hrp = getChar()
+		if not hrp then AUTO_BUY.status = "karakter belum siap" return end
+		if AUTO_BUY.trip then stopAutoBuy("dibatalkan") end
+		AUTO_BUY.queue = {}
+		startAutoBuyTrip(AUTO_BUY.potion, hrp.Position)
+	end)
+	addReminder(page, "Reminder", "Karakter terbang ke penjual potion (bukan teleport) dan hanya bisa beli kalau sudah dekat penjual. Bisa nyala barengan Auto Farm: farm di-pause sebentar, setelah selesai beli langsung lanjut lagi.")
+	addReminder(page, "Cara Pakai", "Pilih potion yang mau dipakai di Auto Potion (semua potion tersedia di daftar, termasuk yang belum ada di tas), lalu nyalakan Auto Buy Potion. Begitu stok salah satu potion habis, karakter terbang membeli 'Jumlah Beli' untuk potion itu; kalau beberapa potion habis sekaligus, semuanya dibeli dalam satu perjalanan. Tombol Beli Sekali hanya untuk tes manual.")
+
+	-- pemisah judul: Auto Potion (pakai potion otomatis)
+	addSection(page, "Auto Potion")
+	addStatus(page, "Status Auto Potion", function()
+		local lines = {}
+		local labels = autoPotionSelectedLabels()
+		lines[1] = "Aktif: " .. (#labels > 0 and table.concat(labels, ", ") or "Off")
+			.. "  •  cek tiap 1 dtk"
+		lines[2] = AUTO_POTION.status .. "  •  terakhir: " .. AUTO_POTION.lastResult
+		return lines
+	end)
+	uiAutoPotionDd = addDropdown(page, "Potion yang Dipakai", {
+		multi = true,
+		searchable = true,
+		options = function()
+			-- semua potion dari daftar penjual + yang ada di tas
+			local list, seen = {}, {}
+			for _, v in ipairs(potionVendorNames()) do
+				seen[v] = true
+				list[#list + 1] = v
+			end
+			for _, p in ipairs(potionCatalog()) do
+				if not seen[p.id] then
+					seen[p.id] = true
+					list[#list + 1] = p.id
+				end
+			end
+			table.sort(list)
+			return list
+		end,
+		isSelected = function(id) return AUTO_POTION.selected[id] == true end,
+		onPick = function(id)
+			if AUTO_POTION.selected[id] then
+				AUTO_POTION.selected[id] = nil
+			else
+				AUTO_POTION.selected[id] = true
+			end
+		end,
+		onReset = function() AUTO_POTION.selected = {} end,
+		valueText = function()
+			local ids = autoPotionSelectedLabels()
+			return #ids > 0 and table.concat(ids, ", ") or "Off"
+		end,
+	})
+	uiAutoPotion = addToggle(page, "Auto Potion", false, function(v)
+		AUTO_POTION.on = v
+		if v then
+			AUTO_POTION.cooldown = {}
+			AUTO_POTION.status = "mulai"
+		else
+			AUTO_POTION.status = "mati"
+		end
+	end)
+	addReminder(page, "Cara Kerja", "Potion dipakai lewat skill/remote game, jadi tetap bisa ngehit walaupun Auto Mining atau Auto Farm Mob sedang jalan (tidak mengganti pickaxe di tangan). Boleh pilih potion yang belum ada di tas — nanti dibeli otomatis oleh Auto Buy Potion.")
+	addReminder(page, "Pakai Otomatis", "Potion hanya dipakai saat buff sudah habis atau sisa <=2 detik, lalu dicek tiap 1 detik supaya langsung dipasang ulang. Tidak ada set interval — potion tetap tidak terbuang.")
+
+	addSection(page, "Merchant Shop (Fungi)")
+	addStatus(page, "Status Merchant Shop", function()
+		local lines = {}
+		lines[1] = "UI: " .. (MERCHANT.isOpen() and "TERBUKA" or "tertutup") .. "  •  Fungi's Potion: " .. MERCHANT.stockText()
+		lines[2] = "Terakhir: " .. MERCHANT.last
+		return lines
+	end)
+	addButton(page, "Buka Merchant Shop (Fungi)", function()
+		local ok, msg = MERCHANT.open()
+		MERCHANT.last = (ok and "dibuka" or ("gagal: " .. tostring(msg))) .. "  •  " .. os.date("%H:%M:%S")
+	end)
+	addButton(page, "Tutup Merchant Shop", function()
+		MERCHANT.close()
+		MERCHANT.last = "ditutup  •  " .. os.date("%H:%M:%S")
+	end)
+	addReminder(page, "Catatan Merchant", "Tombol ini hanya membuka tampilan shop. Kalau potion masih ada stok, beli lewat tombol BUY di shop itu. Stok shop dibatasi server dan bisa habis walau kamu buka dari jauh.")
+end
+-- SELLING
+do
+	local page = newPage("Selling")
+	addSection(page, "Auto Sell Stash")
+	addStatus(page, "Status Auto Sell", function()
+		local lines = {}
+		lines[1] = "Ores: " .. (AUTO_SELL.ores and "ON" or "OFF") .. "  •  Rune: " .. (AUTO_SELL.runes and "ON" or "OFF") .. "  •  tiap " .. string.format("%.1f", AUTO_SELL.interval) .. " dtk"
+		lines[2] = "Terakhir: " .. AUTO_SELL.lastResult
+		return lines
+	end)
+	uiSellInterval = addSlider(page, "Auto Sell Interval (detik)", 1, 300, AUTO_SELL.interval, function(v) return string.format("%.1f", v) end, function(v)
+		AUTO_SELL.interval = v
+	end, 0.1)
+	uiSellOres = addToggle(page, "Auto sell Ores", false, function(v)
+		AUTO_SELL.ores = v
+		if v then AUTO_SELL.lastRun = 0 end
+	end)
+	addButton(page, "Coba Sell Ore", function() AUTO_SELL.test("ore") end)
+	uiSellRunes = addToggle(page, "Auto Sell Rune", false, function(v)
+		AUTO_SELL.runes = v
+		if v then AUTO_SELL.lastRun = 0 end
+	end)
+	addButton(page, "Coba Sell Rune", function() AUTO_SELL.test("rune") end)
+	addReminder(page, "Reminder", "Auto sell cuma bisa digunakan ketika ada gamepass Sell Anywhere.")
+	addReminder(page, "Penting", "Perhatikan isi tas terlebih dahulu. Favorite kan ore/rune yang tidak ingin terjual, karena auto sell akan menjual seluruh ore dan rune yang tidak di-favorite.")
+end
 -- SETTINGS
 do
 	local page = newPage("Settings")
 	addSection(page, "PANEL")
-	addSlider(page, "Skala Panel", 50, 150, 100, function(v) return v .. "%" end, function(v)
+	uiScaleSlider = addSlider(page, "Skala Panel", 50, 150, 100, function(v) return v .. "%" end, function(v)
 		uiScale.Scale = v / 100
 	end)
 	local keyRow = addButton(page, "Tombol Buka/Tutup : RightShift", function()
@@ -2623,28 +3922,79 @@ do
 	addButton(page, "Reset Filter Rock & Ore", function()
 		selectedRocks = {}
 		selectedOres = {}
+		giveOres = {}
 		clearFarmFocus()
 		if uiRockDd then uiRockDd.refresh() end
 		if uiOreDd then uiOreDd.refresh() end
+		if uiGiveOreDd then uiGiveOreDd.refresh() end
 	end)
 	addButton(page, "Matikan Semua Farm & ESP", function()
 		if uiFarmRock then uiFarmRock.set(false) end
 		if uiFarmMob then uiFarmMob.set(false) end
 		if uiEspRock then uiEspRock.set(false) end
 		if uiMobEsp then uiMobEsp.set(false) end
+		if uiGiveOres then uiGiveOres.set(false); giveOresOn = false end
+		if uiSellOres then uiSellOres.set(false); AUTO_SELL.ores = false end
+		if uiSellRunes then uiSellRunes.set(false); AUTO_SELL.runes = false end
+		if uiAutoBuy then uiAutoBuy.set(false) end
+		AUTO_BUY.on = false
+		stopAutoBuy("mati")
+		if uiAutoPotion then uiAutoPotion.set(false) end
+		AUTO_POTION.on = false
+		AUTO_POTION.status = "mati"
 		stopFarm()
 		stopMobFarm()
 		stopEsp()
 		stopMobESP()
 	end)
-	addReminder(page, "Reminder", "Pengaturan tidak disimpan antar sesi. Script harus dijalankan ulang setiap kali place berganti.")
+	addSection(page, "FARM")
+	uiNoMatchDd = addDropdown(page, "Kalau Ore Tidak Cocok", {
+		multi = false,
+		searchable = false,
+		options = function() return { "Tunggu Batu Cocok", "Tambang Batu Lain" } end,
+		isSelected = function(name)
+			return (name == "Tunggu Batu Cocok" and noMatchPolicy == "tunggu")
+				or (name == "Tambang Batu Lain" and noMatchPolicy == "tambang")
+		end,
+		onPick = function(name)
+			noMatchPolicy = (name == "Tambang Batu Lain") and "tambang" or "tunggu"
+			clearFarmFocus()
+		end,
+		onReset = function() end,
+		valueText = function()
+			return noMatchPolicy == "tambang" and "Tambang Batu Lain" or "Tunggu Batu Cocok"
+		end,
+	})
+	addReminder(page, "Kalau Ore Tidak Cocok", "Tunggu Batu Cocok: farm diam kalau semua batu di sekitar ore-nya tidak sesuai filter, sampai batu yang cocok muncul/respawn. Tambang Batu Lain: batu yang ore-nya tidak sesuai tetap dihancurkan sampai habis biar farm tidak diam.")
+	addSection(page, "AUTO SAVE / AUTO LOAD")
+	uiAutoSaveToggle = addToggle(page, "Auto Save Setting", autoSaveOn, function(v)
+		autoSaveOn = v
+		saveSettingsNow()
+	end)
+	uiAutoLoadToggle = addToggle(page, "Auto Load Setting", autoLoadOn, function(v)
+		autoLoadOn = v
+		saveSettingsNow()
+	end)
+	addButton(page, "Simpan Setting Sekarang", function()
+		saveSettingsNow()
+	end)
+	addButton(page, "Hapus File Setting", function()
+		pcall(function()
+			if delfile then delfile(SETTINGS_FILE) end
+		end)
+		-- matikan auto save biar file tidak langsung dibuat lagi
+		autoSaveOn = false
+		if uiAutoSaveToggle then uiAutoSaveToggle.set(false) end
+	end)
+	addReminder(page, "Auto Save / Auto Load", "Semua setting (filter ore, kecepatan, mode, potion, toggle fitur, skala panel) tersimpan otomatis ke kennyth-settings.json. Setiap kali script dijalankan ulang, settingan terakhir langsung dimuat kembali. Matikan Auto Load kalau mau mulai dengan setting default (file tetap disimpan).")
+	addReminder(page, "Reminder", "Setting tersimpan lokal di file kennyth-settings.json, jadi tetap ada walau place berganti. Hapus file itu kalau mau mulai dari default.")
 end
 
 ----------------------------------------------------------------------
 -- tab
 ----------------------------------------------------------------------
 local tabs = {}
-local tabOrder = { "Main", "Settings" }
+local tabOrder = { "Main", "Potion", "Selling", "Settings" }
 
 local function selectTab(name)
 	for n, p in pairs(pages) do p.Visible = (n == name) end
@@ -2692,7 +4042,7 @@ local mainConn = RunService.RenderStepped:Connect(function(dt)
 		end
 		mobEspDraw()
 	end
-	if mobFarmOn then mobFarmStep(dt) end
+	if mobFarmOn and not mobFarmPaused then mobFarmStep(dt) end
 	if retryOn or revealOn then retryStep() end
 end)
 
@@ -2714,6 +4064,29 @@ task.spawn(function()
 		for _, f in ipairs(statusUpdaters) do
 			pcall(f)
 		end
+	end
+end)
+
+-- auto sell berkala selama ada opsi yang aktif
+task.spawn(function()
+	while alive do
+		task.wait(1)
+		if (AUTO_SELL.ores or AUTO_SELL.runes) and not AUTO_SELL.busy and os.clock() - AUTO_SELL.lastRun >= AUTO_SELL.interval then
+			AUTO_SELL.lastRun = os.clock()
+			AUTO_SELL.run()
+		end
+	end
+end)
+
+-- auto potion: cek tiap detik, pasang ulang begitu buff habis
+-- sekaligus cek restock: kalau stok habis -> terbang beli
+task.spawn(function()
+	while alive do
+		task.wait(1)
+		if AUTO_POTION.on and not AUTO_POTION.busy then
+			pcall(autoPotionRun)
+		end
+		pcall(autoRestockCheck)
 	end
 end)
 
@@ -2742,7 +4115,11 @@ refreshOreDropdown = function()
 	if uiOreDd then uiOreDd.refresh() end
 end
 
+local doCleanup
 local api = {
+	destroy = function()
+		if doCleanup then pcall(doCleanup) end
+	end,
 	setRock = function(names)
 		selectedRocks = {}
 		if type(names) == "table" then
@@ -2764,23 +4141,126 @@ local api = {
 	setEsp = function(v) v = v and true or false; uiEspRock.set(v); if v then startEsp() else stopEsp() end end,
 	setFarm = function(v) v = v and true or false; uiFarmRock.set(v); applyFarmRock(v) end,
 	setCrit = function(v) autoCrit = v and true or false; uiCrit.set(autoCrit) end,
+	setGiveOres = function(v)
+		v = v and true or false
+		giveOresOn = v
+		if uiGiveOres then uiGiveOres.set(v) end
+		if not v then
+			giveWait.active = false
+			giveWait.host = nil
+		end
+	end,
 	setMobEsp = function(v) v = v and true or false; uiMobEsp.set(v); if v then startMobESP() else stopMobESP() end end,
 	setMobFarm = function(v) v = v and true or false; uiFarmMob.set(v); applyFarmMob(v) end,
+	setSellOres = function(v)
+		v = v and true or false
+		AUTO_SELL.ores = v
+		if uiSellOres then uiSellOres.set(v) end
+		if v then AUTO_SELL.lastRun = 0 end
+	end,
+	setSellRunes = function(v)
+		v = v and true or false
+		AUTO_SELL.runes = v
+		if uiSellRunes then uiSellRunes.set(v) end
+		if v then AUTO_SELL.lastRun = 0 end
+	end,
+	setSellInterval = function(v)
+		v = tonumber(v)
+		if not v then return end
+		AUTO_SELL.interval = math.clamp(v, 1, 300)
+		if uiSellInterval then uiSellInterval.set(AUTO_SELL.interval) end
+	end,
+	testSell = function(kind)
+		AUTO_SELL.test(kind == "rune" and "rune" or "ore")
+	end,
+	setAutoBuy = function(v)
+		v = v and true or false
+		if uiAutoBuy then uiAutoBuy.set(v) end
+		applyAutoBuy(v)
+	end,
+	setAutoBuyPotion = function(name)
+		if name == nil then return AUTO_BUY.potion end
+		AUTO_BUY.potion = tostring(name)
+		if uiAutoBuyPotionDd then uiAutoBuyPotionDd.refresh() end
+		return AUTO_BUY.potion
+	end,
+	setAutoBuyQty = function(v)
+		v = tonumber(v)
+		if not v then return AUTO_BUY.qty end
+		AUTO_BUY.qty = math.clamp(math.floor(v + 0.5), 1, 10)
+		if uiAutoBuyQty then uiAutoBuyQty.set(AUTO_BUY.qty) end
+		return AUTO_BUY.qty
+	end,
+	buyPotionNow = function()
+		local _, hrp = getChar()
+		if not AUTO_BUY.potion then return false, "pilih potion dulu" end
+		if not hrp then return false, "karakter belum siap" end
+		if AUTO_BUY.trip then stopAutoBuy("dibatalkan") end
+		AUTO_BUY.queue = {}
+		local started = startAutoBuyTrip(AUTO_BUY.potion, hrp.Position)
+		return started, AUTO_BUY.status
+	end,
+	potionList = function() return potionVendorNames() end,
+	setAutoPotion = function(v)
+		v = v and true or false
+		AUTO_POTION.on = v
+		if uiAutoPotion then uiAutoPotion.set(v) end
+		if v then AUTO_POTION.cooldown = {}; AUTO_POTION.status = "mulai" else AUTO_POTION.status = "mati" end
+		return AUTO_POTION.on
+	end,
+	setAutoPotionList = function(ids)
+		AUTO_POTION.selected = {}
+		if type(ids) == "table" then
+			for _, id in ipairs(ids) do AUTO_POTION.selected[tostring(id)] = true end
+		end
+		if uiAutoPotionDd then uiAutoPotionDd.refresh() end
+		return autoPotionSelectedLabels()
+	end,
+	potionBag = function()
+		local out = {}
+		for _, p in ipairs(potionCatalog()) do out[#out + 1] = p.id end
+		return out
+	end,
+	usePotionNow = function(id)
+		id = tostring(id or "")
+		if id == "" then return false, "pilih potion" end
+		local ok = usePotionTool(id)
+		AUTO_POTION.lastResult = (ok and "pakai " or "gagal ") .. id .. " • " .. os.date("%H:%M:%S")
+		return ok
+	end,
 	setRetry = function(v) v = v and true or false; uiRetry.set(v); if v then startAutoRetry() else stopAutoRetry() end end,
 	setReveal = function(v) v = v and true or false; uiReveal.set(v); if v then startAutoReveal() else stopAutoReveal() end end,
 	status = function()
 		return {
 			rock = shortList(selectedRocks),
-			ore = shortList(selectedOres),
+			ore = anySelected(selectedOres) and shortList(selectedOres) or "Off",
 			target = target and target.name,
 			mode = targetMode,
 			crit = autoCrit,
+			giveOres = giveOresOn,
+			giveOreList = anySelected(giveOres) and shortList(giveOres) or "Off",
+			giveWaiting = giveWait.active,
 			espOn = espOn,
 			farmOn = farmOn,
 			mobEsp = mobEspOn,
 			mobFarm = mobFarmOn,
 			mobMode = MOB_CFG.mode,
 			mobHitDistance = MOB_CFG.hitDistance,
+			sellOres = AUTO_SELL.ores,
+			sellRunes = AUTO_SELL.runes,
+			sellInterval = AUTO_SELL.interval,
+			sellLast = AUTO_SELL.lastResult,
+			autoBuy = AUTO_BUY.on,
+			autoBuyTrip = AUTO_BUY.trip,
+			autoBuyPotion = AUTO_BUY.potion,
+			autoBuyQty = AUTO_BUY.qty,
+			autoBuyStatus = AUTO_BUY.status,
+			autoBuyLast = AUTO_BUY.lastResult,
+			farmPaused = farmPaused or mobFarmPaused,
+			autoPotion = AUTO_POTION.on,
+			autoPotionList = table.concat(autoPotionSelectedLabels(), ", "),
+			autoPotionStatus = AUTO_POTION.status,
+			autoPotionLast = AUTO_POTION.lastResult,
 			mined = minedCount,
 		}
 	end,
@@ -2788,12 +4268,21 @@ local api = {
 _G.KennythPanel = api
 _G.RockPanel = api
 
+-- auto load setting yang tersimpan, lalu jalankan auto save berkala
+pcall(restoreSettings)
+startAutoSave()
+
 ----------------------------------------------------------------------
 -- cleanup
 ----------------------------------------------------------------------
 local function cleanup()
 	alive = false
+	settingsAlive = false
 	if mainConn then mainConn:Disconnect(); mainConn = nil end
+	AUTO_POTION.on = false
+	AUTO_POTION.selected = {}
+	AUTO_BUY.on = false
+	stopAutoBuy("cleanup")
 	stopFarm()
 	stopMobFarm()
 	stopEsp()
@@ -2801,6 +4290,23 @@ local function cleanup()
 	panelGui:Destroy()
 	if _G.KennythPanel == api then _G.KennythPanel = nil end
 	if _G.RockPanel == api then _G.RockPanel = nil end
+	-- lepas dari daftar instance aktif
+	local registry = _G.__kennythPanels
+	if type(registry) == "table" then
+		for i = #registry, 1, -1 do
+			if registry[i] == cleanup then table.remove(registry, i) end
+		end
+	end
+end
+doCleanup = cleanup
+-- daftarkan supaya reload berikutnya bisa mematikan instance ini sepenuhnya
+do
+	local registry = _G.__kennythPanels
+	if type(registry) ~= "table" then
+		registry = {}
+		_G.__kennythPanels = registry
+	end
+	table.insert(registry, cleanup)
 end
 pcall(function() STATE.onCleanup(cleanup) end)
 
